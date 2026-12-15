@@ -2,20 +2,18 @@
  * ReleaseGateProvider — agent-local policy evaluator for the
  * `promote.prod` lifecycle stage.
  *
- * Previously this provider called the backend `securityPolicyDecision`
- * GraphQL resolver. That coupled the gate to wspace-security-svc and
- * forced every agent to round-trip through the workspace gateway just
- * to learn whether a build was promotable.
+ * The meta plugin's `SecurityManager` enriches the scan input for
+ * `promote.prod` runs with the upstream scan's findings, summary, and run
+ * metadata (read from encrypted agent storage). This provider evaluates a
+ * small, deterministic Rego-equivalent policy in TypeScript and returns a
+ * NormalizedFinding[] for any deny reason.
  *
- * The agent-local model: the meta plugin's `SecurityManager` enriches
- * the scan input for `promote.prod` runs with the upstream scan's
- * findings + summary (read from the local SQLite cache). This provider
- * evaluates a small, deterministic rego-equivalent policy in TypeScript
- * and returns a NormalizedFinding[] for any deny reason.
- *
- * Rules evaluated (mirror the rego in vibecontrols-specs/security/stage-10-promote-prod.md):
+ * Rules evaluated (mirror the Rego in vibecontrols-specs/security/stage-10-promote-prod.md):
+ *   - DENY if no upstream scan run ID is recorded or the upstream scan run
+ *     cannot be resolved (missing summary or upstreamRunFound === false).
+ *   - DENY if the upstream scan did not succeed, belongs to a different
+ *     vibe or commit, or ran in an unexpected stage.
  *   - DENY if any upstream finding is severity "critical" and status "open".
- *   - DENY if the upstream scan has no recorded summary (build didn't run).
  *   - DENY if input.config.requireSignedArtifact is true and config.signature is missing.
  *   - DENY if input.config.maxHighOpen is set and high+open count exceeds it.
  *   - ALLOW otherwise.
@@ -40,8 +38,9 @@ import type {
   SecurityStage,
 } from "@vibecontrols/vibe-plugin-security/types";
 
-const POLICY_VERSION = 2;
+const POLICY_VERSION = 3;
 const POLICY_ID = "vibecontrols.security.release";
+const DEFAULT_UPSTREAM_STAGE = "build";
 
 interface UpstreamFindingInput {
   fingerprint: string;
@@ -56,6 +55,12 @@ interface UpstreamFindingInput {
 
 interface ReleaseGateConfig {
   upstreamScanRunId?: string;
+  upstreamRunFound?: boolean;
+  upstreamRunStatus?: string;
+  upstreamRunVibeId?: string;
+  upstreamRunCommit?: string;
+  upstreamRunStage?: string;
+  expectedUpstreamStage?: string;
   upstreamFindings?: UpstreamFindingInput[];
   upstreamSummary?: SecurityScanSummary;
   requireSignedArtifact?: boolean;
@@ -70,10 +75,12 @@ interface PolicyDecision {
   policyVersion: number;
   policyId: string;
   input: {
-    summary: SecurityScanSummary;
+    summary: SecurityScanSummary | null;
     openCriticalCount: number;
     openHighCount: number;
     upstreamScanRunId?: string;
+    upstreamRunStatus?: string;
+    upstreamRunStage?: string;
   };
 }
 
@@ -97,17 +104,10 @@ export class ReleaseGateProvider implements SecurityProvider {
     input.onProgress?.({ pct: 10, message: "Loading upstream scan data" });
 
     const upstreamFindings = cfg.upstreamFindings ?? [];
-    const upstreamSummary: SecurityScanSummary = cfg.upstreamSummary ?? {
-      critical: 0,
-      high: 0,
-      medium: 0,
-      low: 0,
-      info: 0,
-    };
 
     input.onProgress?.({ pct: 40, message: "Evaluating release gate policy" });
 
-    const decision = evaluatePolicy(upstreamFindings, upstreamSummary, cfg);
+    const decision = evaluatePolicy(upstreamFindings, cfg.upstreamSummary, cfg, input);
 
     input.onProgress?.({ pct: 70, message: "Building deny[] -> findings" });
 
@@ -163,10 +163,22 @@ export class ReleaseGateProvider implements SecurityProvider {
   }
 }
 
+function isValidSummary(summary: SecurityScanSummary | undefined): summary is SecurityScanSummary {
+  if (!summary || typeof summary !== "object") return false;
+  return (
+    typeof summary.critical === "number" &&
+    typeof summary.high === "number" &&
+    typeof summary.medium === "number" &&
+    typeof summary.low === "number" &&
+    typeof summary.info === "number"
+  );
+}
+
 function evaluatePolicy(
   upstreamFindings: UpstreamFindingInput[],
-  summary: SecurityScanSummary,
+  summary: SecurityScanSummary | undefined,
   cfg: ReleaseGateConfig,
+  input: Pick<SecurityScanInput, "vibeId" | "commit">,
 ): PolicyDecision {
   const denyReasons: string[] = [];
 
@@ -175,6 +187,38 @@ function evaluatePolicy(
   );
   const openHighs = upstreamFindings.filter((f) => f.severity === "high" && f.status === "open");
 
+  if (!cfg.upstreamScanRunId || cfg.upstreamScanRunId.trim().length === 0) {
+    denyReasons.push("No upstream scan recorded — build stage must run before promote.prod");
+  } else if (cfg.upstreamRunFound === false || !isValidSummary(summary)) {
+    denyReasons.push(
+      `Upstream scan '${cfg.upstreamScanRunId}' not found or missing summary — build stage must complete before promote.prod`,
+    );
+  } else {
+    if (cfg.upstreamRunStatus !== undefined && cfg.upstreamRunStatus !== "succeeded") {
+      denyReasons.push(
+        `Upstream scan '${cfg.upstreamScanRunId}' did not succeed (status: ${cfg.upstreamRunStatus})`,
+      );
+    }
+    if (cfg.upstreamRunVibeId !== undefined && cfg.upstreamRunVibeId !== input.vibeId) {
+      denyReasons.push(
+        `Upstream scan '${cfg.upstreamScanRunId}' vibe mismatch (${cfg.upstreamRunVibeId} != ${input.vibeId})`,
+      );
+    }
+    if (cfg.upstreamRunCommit !== undefined && cfg.upstreamRunCommit !== input.commit) {
+      denyReasons.push(
+        `Upstream scan '${cfg.upstreamScanRunId}' commit mismatch (${cfg.upstreamRunCommit} != ${input.commit})`,
+      );
+    }
+    if (cfg.upstreamRunStage !== undefined) {
+      const expectedStage = cfg.expectedUpstreamStage ?? DEFAULT_UPSTREAM_STAGE;
+      if (cfg.upstreamRunStage === "promote.prod" || cfg.upstreamRunStage !== expectedStage) {
+        denyReasons.push(
+          `Upstream scan '${cfg.upstreamScanRunId}' stage mismatch (${cfg.upstreamRunStage} != ${expectedStage})`,
+        );
+      }
+    }
+  }
+
   if (openCriticals.length > 0) {
     denyReasons.push(
       `${openCriticals.length} critical finding(s) open: ${openCriticals
@@ -182,17 +226,6 @@ function evaluatePolicy(
         .map((f) => f.ruleId)
         .join(", ")}${openCriticals.length > 3 ? "..." : ""}`,
     );
-  }
-
-  if (
-    !cfg.upstreamScanRunId &&
-    summary.critical === 0 &&
-    summary.high === 0 &&
-    summary.medium === 0 &&
-    summary.low === 0 &&
-    summary.info === 0
-  ) {
-    denyReasons.push("No upstream scan recorded — build stage must run before promote.prod");
   }
 
   if (cfg.requireSignedArtifact && !cfg.signature?.verified) {
@@ -212,10 +245,12 @@ function evaluatePolicy(
     policyVersion: POLICY_VERSION,
     policyId: POLICY_ID,
     input: {
-      summary,
+      summary: isValidSummary(summary) ? summary : null,
       openCriticalCount: openCriticals.length,
       openHighCount: openHighs.length,
       upstreamScanRunId: cfg.upstreamScanRunId,
+      upstreamRunStatus: cfg.upstreamRunStatus,
+      upstreamRunStage: cfg.upstreamRunStage,
     },
   };
 }

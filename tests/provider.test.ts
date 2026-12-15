@@ -152,4 +152,116 @@ describe("ReleaseGateProvider (agent-local)", () => {
     );
     expect(result.findings.some((f) => /maxHighOpen/i.test(f.title))).toBe(true);
   });
+
+  test("DENY when upstreamScanRunId is supplied but upstream summary is missing", async () => {
+    const p = new ReleaseGateProvider();
+    const workdir = await fs.mkdtemp(path.join(tmpdir(), "release-gate-test-"));
+    await p.init({});
+    const result = await p.run(
+      baseInput(workdir, {
+        upstreamScanRunId: "missing-run-id",
+      }),
+    );
+    expect(result.status).toBe("succeeded");
+    expect(result.findings.length).toBeGreaterThan(0);
+    expect(result.findings.some((f) => /not found|missing summary/i.test(f.title))).toBe(true);
+  });
+
+  test("DENY when upstreamRunFound is false even if summary is provided", async () => {
+    const p = new ReleaseGateProvider();
+    const workdir = await fs.mkdtemp(path.join(tmpdir(), "release-gate-test-"));
+    await p.init({});
+    const result = await p.run(
+      baseInput(workdir, {
+        upstreamScanRunId: "missing-run-id",
+        upstreamRunFound: false,
+        upstreamSummary: { critical: 0, high: 0, medium: 0, low: 0, info: 0 },
+      }),
+    );
+    expect(result.findings.some((f) => /not found|missing summary/i.test(f.title))).toBe(true);
+  });
+
+  test("DENY when upstream scan did not succeed (errored or incomplete)", async () => {
+    const p = new ReleaseGateProvider();
+    const workdir = await fs.mkdtemp(path.join(tmpdir(), "release-gate-test-"));
+    await p.init({});
+    const result = await p.run(
+      baseInput(workdir, {
+        upstreamScanRunId: "build-run-err",
+        upstreamRunFound: true,
+        upstreamRunStatus: "errored",
+        upstreamRunVibeId: "v1",
+        upstreamRunCommit: "c",
+        upstreamRunStage: "build",
+        upstreamSummary: { critical: 0, high: 0, medium: 0, low: 0, info: 0 },
+        upstreamFindings: [],
+      }),
+    );
+    expect(result.findings.some((f) => /did not succeed/i.test(f.title))).toBe(true);
+  });
+
+  test("DENY when upstream scan vibe, commit, or stage does not match", async () => {
+    const p = new ReleaseGateProvider();
+    const workdir = await fs.mkdtemp(path.join(tmpdir(), "release-gate-test-"));
+    await p.init({});
+
+    const badVibe = await p.run(
+      baseInput(workdir, {
+        upstreamScanRunId: "build-run-vibe",
+        upstreamRunFound: true,
+        upstreamRunStatus: "succeeded",
+        upstreamRunVibeId: "other-vibe",
+        upstreamRunCommit: "c",
+        upstreamRunStage: "build",
+        upstreamSummary: { critical: 0, high: 0, medium: 0, low: 0, info: 0 },
+      }),
+    );
+    expect(badVibe.findings.some((f) => /vibe mismatch/i.test(f.title))).toBe(true);
+
+    const badCommit = await p.run(
+      baseInput(workdir, {
+        upstreamScanRunId: "build-run-commit",
+        upstreamRunFound: true,
+        upstreamRunStatus: "succeeded",
+        upstreamRunVibeId: "v1",
+        upstreamRunCommit: "different-commit",
+        upstreamRunStage: "build",
+        upstreamSummary: { critical: 0, high: 0, medium: 0, low: 0, info: 0 },
+      }),
+    );
+    expect(badCommit.findings.some((f) => /commit mismatch/i.test(f.title))).toBe(true);
+
+    const badStage = await p.run(
+      baseInput(workdir, {
+        upstreamScanRunId: "build-run-stage",
+        upstreamRunFound: true,
+        upstreamRunStatus: "succeeded",
+        upstreamRunVibeId: "v1",
+        upstreamRunCommit: "c",
+        upstreamRunStage: "pull_request.fast",
+        upstreamSummary: { critical: 0, high: 0, medium: 0, low: 0, info: 0 },
+      }),
+    );
+    expect(badStage.findings.some((f) => /stage mismatch/i.test(f.title))).toBe(true);
+  });
+
+  test("ALLOW when upstream scan is found, succeeded, and matches vibe/commit/stage", async () => {
+    const p = new ReleaseGateProvider();
+    const workdir = await fs.mkdtemp(path.join(tmpdir(), "release-gate-test-"));
+    await p.init({});
+    const result = await p.run(
+      baseInput(workdir, {
+        upstreamScanRunId: "build-run-ok",
+        upstreamRunFound: true,
+        upstreamRunStatus: "succeeded",
+        upstreamRunVibeId: "v1",
+        upstreamRunCommit: "c",
+        upstreamRunStage: "build",
+        upstreamSummary: { critical: 0, high: 0, medium: 1, low: 0, info: 0 },
+        upstreamFindings: [],
+      }),
+    );
+    expect(result.status).toBe("succeeded");
+    expect(result.findings).toHaveLength(0);
+  });
 });

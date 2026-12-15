@@ -1,24 +1,23 @@
 # @vibecontrols/vibe-plugin-security-release-gate
 
-OPA-backed release gate for the `promote.prod` lifecycle stage in [VibeControls](https://vibecontrols.com). Does **not** shell out — it calls the backend's `securityPolicyDecision(scanRunId)` GraphQL resolver, which in turn POSTs to the existing `opa-wspace:8181` ACA sidecar with the appropriate Rego bundle.
+Agent-local release gate for the `promote.prod` lifecycle stage in [VibeControls](https://vibecontrols.com). Evaluates a deterministic Rego-equivalent promotion policy in TypeScript inside the agent process without shelling out or calling a remote OPA sidecar.
 
 Registers as a `security.release` provider (name `opa-release-gate`) with the [`@vibecontrols/vibe-plugin-security`](https://www.npmjs.com/package/@vibecontrols/vibe-plugin-security) meta plugin.
 
-## Decision input
+## Trust boundaries & upstream validation
 
-The backend resolver loads:
+Before invoking this provider for `promote.prod`, `SecurityManager` enriches `input.config` with the referenced upstream scan run (`upstreamScanRunId`) and its findings from encrypted agent storage (`StorageProvider`).
 
-- the scan run's `summary` (severity counts)
-- open `SecurityFinding[]` (joined to active `SecurityException[]`)
-- the workspace + per-vibe `SecurityPolicy` (level: `advisory` / `warn` / `block`)
-- artifact metadata (signed? SBOM present? pinned by digest?)
+The local policy evaluator enforces fail-closed promotion checks:
 
-It POSTs the document to `POST {OPA_URL}/v1/data/vibecontrols/security/release/allow` and caches the decision in Valkey for 5 minutes keyed by `(scanRunId, policyVersion)`.
+- **Upstream run presence**: rejects promotion if `upstreamScanRunId` is omitted, cannot be found (`upstreamRunFound === false`), or lacks a valid `upstreamSummary` (missing upstream records are never replaced with zero counts).
+- **Upstream run binding**: when run metadata is provided, requires `upstreamRunStatus === "succeeded"`, matching `vibeId`, matching `commit`, and matching upstream stage (defaults to `build`, never `promote.prod`).
+- **Severity & artifact thresholds**: denies promotion on any open `critical` finding, when `openHighCount > maxHighOpen` (if configured), or when `requireSignedArtifact` is enabled without a verified signature.
 
 ## Provider output
 
-- `NormalizedFinding[]` — one row per `deny[]` entry with `category: "policy"` and severity derived from the policy expression
-- Evidence: a single `opa-decision` JSON document containing the input + decision (uploaded to S3 for the audit trail)
+- `NormalizedFinding[]` — one row per `deny[]` entry with `category: "policy"` and severity `high`.
+- Evidence: a local `opa-decision.json` document containing the policy decision, deny reasons, and evaluated summary metadata (uploaded by the security orchestrator to workspace storage for the audit trail).
 
 <!-- VIBECONTROLS_OSS_FOOTER_START -->
 

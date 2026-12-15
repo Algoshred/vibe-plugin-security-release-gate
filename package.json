@@ -4,7 +4,7 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
-  "description": "OPA-backed release-gate provider for the promote.prod lifecycle stage. Calls the backend policy decision resolver and maps deny[] to NormalizedFinding[]. Registers as a security.release provider with @vibecontrols/vibe-plugin-security.",
+  "description": "Agent-local release-gate policy provider for the promote.prod lifecycle stage. Evaluates upstream scan results deterministically and maps deny[] to NormalizedFinding[]. Registers as a security.release provider with @vibecontrols/vibe-plugin-security.",
   "engines": {
     "bun": ">=1.4.4"
   },
@@ -91,5 +91,8 @@
         "knip"
       ]
     }
+  },
+  "overrides": {
+    "minimatch": ">=11.0.7"
   }
 }
