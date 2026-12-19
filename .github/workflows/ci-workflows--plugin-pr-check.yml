@@ -1,4 +1,4 @@
-# vendored from algoshred/ci-workflows@6bbbfa565a36842cce3bdbcde52f6b924a9345c6 # v2026.1205.2
+# vendored from algoshred/ci-workflows@a6d07496ec6f7d6334b08fa32070b043f99f50bb
 # source: .github/workflows/plugin-pr-check.yml. Do not edit: regenerate with scripts/vendor.ts in algoshred/ci-workflows.
 # Reusable PR check for public vibe plugins (`vibe-plugin-*`, plan sections 8.3
 # and 10.7). Plugin repositories are PUBLIC and cannot call this private
